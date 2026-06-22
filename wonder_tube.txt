@@ -1,0 +1,209 @@
+import bpy
+import bmesh
+import math
+
+# ==========================
+# 清空场景
+# ==========================
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete()
+
+# ==========================
+# 参数（单位：mm）
+# ==========================
+公差      = 0.09
+壁厚      = 2
+风管直径  = 150 - 4*公差
+风管内径  = 风管直径 - 2*壁厚
+法兰长    = 180
+法兰宽    = 180
+法兰厚    = 5
+磁铁直径  = 12 + 2*公差
+磁铁深度  = 5
+磁铁边距  = 20
+
+风管外径 = 风管内径 + 壁厚 * 2
+
+# ---- 弯管参数 ----
+弯曲角度   = 35
+弯曲半径   = 100    # 修复①：自动校正，确保 >= 外径/2 + 1mm 安全余量
+弯管分段数 = 32
+截面段数   = 64
+
+# 修复①：弯曲半径下限保护
+最小弯曲半径 = 风管外径 / 2 + 1
+if 弯曲半径 < 最小弯曲半径:
+    print(f"⚠️  弯曲半径 {弯曲半径} 太小（外径/2={风管外径/2:.1f}），已自动修正为 {最小弯曲半径:.1f}")
+    弯曲半径 = 最小弯曲半径
+
+# ==========================
+# 辅助函数
+# ==========================
+def 应用变换(obj):
+    bpy.ops.object.select_all(action='DESELECT')
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+def 布尔差集(主体, 刀具, solver='EXACT'):
+    mod = 主体.modifiers.new(name="布尔切割", type='BOOLEAN')
+    mod.operation = 'DIFFERENCE'
+    mod.object = 刀具
+    if hasattr(mod, 'solver'):
+        mod.solver = solver
+    bpy.context.view_layer.objects.active = 主体
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    bpy.data.objects.remove(刀具, do_unlink=True)
+
+def 创建弯管(外半径, 内半径, 弯曲角度_deg, 弯曲半径, 分段数, 截面段数, 名称):
+    弯曲角度_rad = math.radians(弯曲角度_deg)
+    bm = bmesh.new()
+
+    外圈 = []
+    内圈 = []
+    for i in range(截面段数):
+        a = 2 * math.pi * i / 截面段数
+        外圈.append(bm.verts.new((外半径 * math.cos(a), 外半径 * math.sin(a), 0)))
+        内圈.append(bm.verts.new((内半径 * math.cos(a), 内半径 * math.sin(a), 0)))
+
+    bm.verts.ensure_lookup_table()
+
+    for i in range(截面段数):
+        i2 = (i + 1) % 截面段数
+        bm.faces.new((外圈[i], 外圈[i2], 内圈[i2], 内圈[i]))
+
+    bm.normal_update()
+
+    spin_geom = list(bm.verts) + list(bm.edges) + list(bm.faces)
+    bmesh.ops.spin(
+        bm,
+        geom=spin_geom,
+        cent=(弯曲半径, 0, 0),
+        axis=(0, 1, 0),
+        angle=-弯曲角度_rad,
+        steps=分段数,
+        use_duplicate=False
+    )
+
+    bm.normal_update()
+    mesh = bpy.data.meshes.new(名称)
+    bm.to_mesh(mesh)
+    bm.free()
+
+    obj = bpy.data.objects.new(名称, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+# ==========================
+# 法兰（实心方块）
+# ==========================
+bpy.ops.mesh.primitive_cube_add(location=(0, 0, 法兰厚 / 2))
+法兰 = bpy.context.object
+法兰.name = "法兰"
+法兰.scale = (法兰长 / 2, 法兰宽 / 2, 法兰厚 / 2)
+应用变换(法兰)
+
+# ==========================
+# 弯管
+# ==========================
+风管 = 创建弯管(
+    外半径=风管外径 / 2,
+    内半径=风管内径 / 2,
+    弯曲角度_deg=弯曲角度,
+    弯曲半径=弯曲半径,
+    分段数=弯管分段数,
+    截面段数=截面段数,
+    名称="风管"
+)
+风管.location = (0, 0, 法兰厚 - 1)   # 下沉 1mm 进入法兰，确保管壁与法兰实体重叠
+应用变换(风管)
+
+# ==========================
+# 法兰中心圆孔
+# ==========================
+bpy.ops.mesh.primitive_cylinder_add(
+    vertices=128,
+    radius=风管内径 / 2,
+    depth=法兰厚 + 2,
+    location=(0, 0, 法兰厚 / 2)
+)
+法兰孔刀具 = bpy.context.object
+法兰孔刀具.name = "法兰孔刀具"
+应用变换(法兰孔刀具)
+布尔差集(法兰, 法兰孔刀具)
+
+# ==========================
+# 合并法兰和风管：用布尔并集真正融合网格，而非仅 join
+# join 只合并对象，接触面处网格不连续，切片软件会识别为两个独立壳体
+# 布尔 UNION 才能让两者在接触区域真正合并成一个连续流形
+# ==========================
+# 先用风管对法兰做布尔并集
+布尔并集修改器 = 法兰.modifiers.new(name="并集风管", type='BOOLEAN')
+布尔并集修改器.operation = 'UNION'
+布尔并集修改器.object = 风管
+if hasattr(布尔并集修改器, 'solver'):
+    布尔并集修改器.solver = 'EXACT'
+bpy.context.view_layer.objects.active = 法兰
+bpy.ops.object.modifier_apply(modifier=布尔并集修改器.name)
+bpy.data.objects.remove(风管, do_unlink=True)
+主体 = 法兰
+主体.name = "排风磁吸主体"
+
+# ==========================
+# 修复②：磁铁孔
+# 原问题：刀具顶面与法兰顶面/风管起点环面共面（都在 z=法兰厚=5），
+# EXACT 求解器遇到共面时经常失效。
+# 解决：刀具从法兰顶面上方 0.5mm 处开始（避开共面），向下穿透整个法兰厚度，
+# 深度 = 磁铁深度 + 0.5(顶部超出) + 0.5(底部超出) 确保完全切透。
+# ==========================
+孔位 = [
+    ( 法兰长 / 2 - 磁铁边距,  法兰宽 / 2 - 磁铁边距),
+    (-法兰长 / 2 + 磁铁边距,  法兰宽 / 2 - 磁铁边距),
+    ( 法兰长 / 2 - 磁铁边距, -法兰宽 / 2 + 磁铁边距),
+    (-法兰长 / 2 + 磁铁边距, -法兰宽 / 2 + 磁铁边距),
+]
+
+顶部超出 = 0.5   # 刀具顶面高于法兰顶面，避开共面
+底部超出 = 0.5   # 刀具底面低于孔底，确保切透
+
+for x, y in 孔位:
+    刀具总深  = 磁铁深度 + 顶部超出 + 底部超出
+    # 孔从 法兰顶面+顶部超出 处向下打到 法兰厚-磁铁深度-底部超出
+    # 刀具中心 z = 法兰厚 + 顶部超出 - 刀具总深/2
+    孔中心_z  = 法兰厚 + 顶部超出 - 刀具总深 / 2
+
+    bpy.ops.mesh.primitive_cylinder_add(
+        vertices=64,
+        radius=磁铁直径 / 2,
+        depth=刀具总深,
+        location=(x, y, 孔中心_z)
+    )
+    刀具 = bpy.context.object
+    刀具.name = "磁铁孔刀具"
+    应用变换(刀具)
+    # 修复②：改用 FAST 求解器——磁铁孔是简单圆柱切矩形体，
+    # FAST 对此类几何更稳定，不会因为共面问题跳过
+    布尔差集(主体, 刀具, solver='FAST')
+
+# ==========================
+# 翻转：法兰贴平面朝上，风管向下伸出
+# 当前模型法兰在 z=0~5，风管向 +Z 伸出；
+# 绕 X 轴旋转 180° 后法兰仍在 z=0（因原点在法兰底面），风管改为向 -Z 伸出，
+# 再沿 Z 平移 法兰厚 使法兰顶面回到 z=0（即贴天花板的那一面朝上）。
+# ==========================
+import math as _math
+主体.rotation_euler[0] = _math.radians(180)
+主体.location[2] = 法兰厚
+应用变换(主体)
+
+# ==========================
+# 完成
+# ==========================
+bpy.ops.object.select_all(action='DESELECT')
+主体.select_set(True)
+bpy.context.view_layer.objects.active = 主体
+print("✅ 排风磁吸部件生成完成！")
+print(f"   法兰：{法兰长}×{法兰宽}×{法兰厚} mm，中心孔径 {风管内径:.1f} mm")
+print(f"   风管：内径 {风管内径:.1f} mm，外径 {风管外径:.1f} mm，壁厚 {壁厚} mm")
+print(f"   弯曲角度 {弯曲角度}°，弯曲半径 {弯曲半径:.1f} mm")
+print(f"   磁铁孔：直径 {磁铁直径:.2f} mm，深度 {磁铁深度} mm，共 4 个")

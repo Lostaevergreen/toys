@@ -1,0 +1,148 @@
+import bpy
+import bmesh
+
+# ==========================
+# 清空场景
+# ==========================
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete()
+
+# ==========================
+# 参数（单位：mm）
+# ==========================
+公差    = 0.09
+壁厚       = 2
+风管直径  =  150 - 4*公差
+风管内径   = 风管直径 - 2*壁厚
+风管高度   = 40
+法兰长     = 180
+法兰宽     = 180
+法兰厚     = 5
+磁铁直径   = 12 + 2*公差
+磁铁深度   = 5
+磁铁边距   = 20
+
+
+风管外径 = 风管内径 + 壁厚 * 2
+
+# ==========================
+# 辅助函数
+# ==========================
+def 应用变换(obj):
+    bpy.ops.object.select_all(action='DESELECT')
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+def 布尔差集(主体, 刀具):
+    """对主体执行布尔差集，完成后删除刀具"""
+    mod = 主体.modifiers.new(name="布尔切割", type='BOOLEAN')
+    mod.operation = 'DIFFERENCE'
+    mod.object = 刀具
+    if hasattr(mod, 'solver'):
+        mod.solver = 'EXACT'
+    bpy.context.view_layer.objects.active = 主体
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    bpy.data.objects.remove(刀具, do_unlink=True)
+
+# ==========================
+# 法兰（实心方块）
+# ==========================
+bpy.ops.mesh.primitive_cube_add(location=(0, 0, 法兰厚 / 2))
+法兰 = bpy.context.object
+法兰.name = "法兰"
+法兰.scale = (法兰长 / 2, 法兰宽 / 2, 法兰厚 / 2)
+应用变换(法兰)
+
+# ==========================
+# 空心风管：外圆柱 - 内圆柱 布尔差
+# ==========================
+风管底面_z = 法兰厚
+风管中心_z = 风管底面_z + 风管高度/ 2
+
+# 外圆柱（实心）
+bpy.ops.mesh.primitive_cylinder_add(
+    vertices=128,
+    radius=风管外径 / 2,
+    depth=风管高度,
+    location=(0, 0, 风管中心_z)
+)
+风管外 = bpy.context.object
+风管外.name = "风管外"
+应用变换(风管外)
+
+# 内圆柱（刀具，稍高 +2 确保完全贯穿）
+bpy.ops.mesh.primitive_cylinder_add(
+    vertices=128,
+    radius=风管内径 / 2,
+    depth=风管高度 + 2,
+    location=(0, 0, 风管中心_z)
+)
+风管内刀具 = bpy.context.object
+风管内刀具.name = "风管内刀具"
+应用变换(风管内刀具)
+
+# 布尔差：挖空内径
+布尔差集(风管外, 风管内刀具)
+风管 = 风管外   # 此时风管外已是空心管
+
+# ==========================
+# 法兰中心圆孔（与风管内径对齐）
+# ==========================
+bpy.ops.mesh.primitive_cylinder_add(
+    vertices=128,
+    radius=风管内径 / 2,
+    depth=法兰厚 + 2,
+    location=(0, 0, 法兰厚 / 2)
+)
+法兰孔刀具 = bpy.context.object
+法兰孔刀具.name = "法兰孔刀具"
+应用变换(法兰孔刀具)
+布尔差集(法兰, 法兰孔刀具)
+
+# ==========================
+# 合并法兰和风管
+# ==========================
+bpy.ops.object.select_all(action='DESELECT')
+法兰.select_set(True)
+风管.select_set(True)
+bpy.context.view_layer.objects.active = 法兰
+bpy.ops.object.join()
+主体 = bpy.context.object
+主体.name = "排风磁吸主体"
+
+# ==========================
+# 磁铁孔（四角盲孔，从法兰顶面向下）
+# ==========================
+孔位 = [
+    ( 法兰长 / 2 - 磁铁边距,  法兰宽 / 2 - 磁铁边距),
+    (-法兰长 / 2 + 磁铁边距,  法兰宽 / 2 - 磁铁边距),
+    ( 法兰长 / 2 - 磁铁边距, -法兰宽 / 2 + 磁铁边距),
+    (-法兰长 / 2 + 磁铁边距, -法兰宽 / 2 + 磁铁边距),
+]
+
+for x, y in 孔位:
+    孔中心_z = 法兰厚 - 磁铁深度 / 2   # 孔从顶面向下 磁铁深度
+    刀具深度  = 磁铁深度 + 1            # 多 1mm 穿透顶面
+
+    bpy.ops.mesh.primitive_cylinder_add(
+        vertices=64,
+        radius=磁铁直径 / 2,
+        depth=刀具深度,
+        location=(x, y, 孔中心_z)
+    )
+    刀具 = bpy.context.object
+    刀具.name = "磁铁孔刀具"
+    应用变换(刀具)
+    布尔差集(主体, 刀具)
+
+# ==========================
+# 完成
+# ==========================
+bpy.ops.object.select_all(action='DESELECT')
+主体.select_set(True)
+bpy.context.view_layer.objects.active = 主体
+print("✅ 排风磁吸部件生成完成！")
+print(f"   法兰：{法兰长}×{法兰宽}×{法兰厚} mm，中心孔径 {风管内径} mm")
+print(f"   风管：内径 {风管内径} mm，外径 {风管外径} mm，壁厚 {壁厚} mm，高度 {风管高度} mm")
+print(f"   磁铁孔：直径 {磁铁直径} mm，深度 {磁铁深度} mm，共 4 个")
